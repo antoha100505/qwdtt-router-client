@@ -75,6 +75,16 @@ func (l *Logger) Log(level Level, msg string) {
 	l.add(Entry{Time: time.Now().UTC(), Level: level, Message: profiles.MaskText(msg), Source: "app"})
 }
 
+// Capture кладёт строку только в память, без записи app.log на флеш.
+func (l *Logger) Capture(msg string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ring = append(l.ring, Entry{Time: time.Now().UTC(), Level: LevelInfo, Message: profiles.MaskText(msg), Source: "app"})
+	if len(l.ring) > l.max {
+		l.ring = l.ring[len(l.ring)-l.max:]
+	}
+}
+
 func (l *Logger) Audit(action, ip, msg string) {
 	l.add(Entry{
 		Time:    time.Now().UTC(),

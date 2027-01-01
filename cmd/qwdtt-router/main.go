@@ -96,11 +96,15 @@ func runServe(dataDir, bind string) error {
 	}
 	defer lg.Close()
 
+	// datapath пишет через стандартный log: дублируем эти строки в «Журнал» панели.
+	log.SetFlags(0)
+	log.SetOutput(panelWriter{lg})
+
 	runner := keenetic.ExecRunner{}
 	netb := keenetic.NewBackend(runner)
 	netb.StateFile = keenetic.StatePath(dataDir)
 	netb.SetLogger(func(m string) { lg.Log(logs.LevelInfo, m) })
-	col := stats.NewCollector("qwdtt0")
+	col := stats.NewCollector(keenetic.TUNName)
 	mgr := connection.New(connection.Options{
 		Tunnel: core.DatapathTunnel{},
 		Net:    netb,
@@ -144,6 +148,16 @@ func runServe(dataDir, bind string) error {
 		return err
 	}
 	return nil
+}
+
+// panelWriter пишет строку в stderr (файл лога) и в буфер панели.
+type panelWriter struct{ lg *logs.Logger }
+
+func (w panelWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimRight(string(p), "\n")
+	w.lg.Capture(msg)
+	fmt.Fprintf(os.Stderr, "%s %s\n", time.Now().Format("2006/01/02 15:04:05"), msg)
+	return len(p), nil
 }
 
 func runRestore(dataDir string) error {

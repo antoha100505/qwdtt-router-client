@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"net"
+//	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,12 +29,22 @@ type applied struct {
 	ipset    [][]string
 }
 
+type policyInfo struct {
+	table4 int
+	mark   string // "0xffffaab"
+}
+
 // Backend applies and rolls back only QWDTT_* rules.
 type Backend struct {
 	Runner    Runner
 	log       func(string)
 	last      applied
 	StateFile string
+
+	mu              sync.Mutex
+	lastPolicy      Policy
+	lastPolicyTable int
+	watchCancel     context.CancelFunc
 }
 
 func NewBackend(r Runner) *Backend {
@@ -87,6 +100,129 @@ func containsPrefix(args []string, p string) bool {
 	return false
 }
 
+// qwdttPolicyInfo находит table4 и mark политики qWDTT.
+// Приоритет: description содержит "qwdtt" (case-insensitive) и политика содержит OpkgTun0.
+// Fallback: ровно одна политика содержит OpkgTun0.
+func (b *Backend) qwdttPolicyInfo(ctx context.Context) policyInfo {
+	stdout, _, err := b.Runner.Run(ctx, "/bin/ndmc", "-c", "show ip policy")
+	if err != nil {
+		return policyInfo{}
+	}
+
+	type pol struct {
+		desc       string
+		table4     int
+		mark       string
+		hasOpkgTun bool
+	}
+
+	var pols []*pol
+	var cur *pol
+
+	for _, line := range strings.Split(stdout, "\n") {
+		s := strings.TrimSpace(line)
+		if strings.HasPrefix(s, "policy, name =") {
+			cur = &pol{}
+			parts := strings.Split(s, ",")
+			for _, part := range parts {
+				part = strings.TrimSpace(part)
+				if strings.HasPrefix(part, "description =") {
+					cur.desc = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(part, "description ="), ":"))
+				}
+			}
+			pols = append(pols, cur)
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		if strings.HasPrefix(s, "table4:") {
+			fields := strings.Fields(s)
+			if len(fields) >= 2 {
+				if t, err := strconv.Atoi(fields[1]); err == nil {
+					cur.table4 = t
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(s, "mark:") {
+			fields := strings.Fields(s)
+			if len(fields) >= 2 {
+				m := fields[1]
+				if !strings.HasPrefix(m, "0x") {
+					m = "0x" + m
+				}
+				cur.mark = m
+			}
+			continue
+		}
+		if strings.Contains(s, "interface: OpkgTun0") {
+			cur.hasOpkgTun = true
+		}
+	}
+
+	for _, p := range pols {
+		if strings.Contains(strings.ToLower(p.desc), "qwdtt") && p.hasOpkgTun && p.table4 != 0 {
+			return policyInfo{table4: p.table4, mark: p.mark}
+		}
+	}
+	var candidates []*pol
+	for _, p := range pols {
+		if p.hasOpkgTun && p.table4 != 0 {
+			candidates = append(candidates, p)
+		}
+	}
+	if len(candidates) == 1 {
+		return policyInfo{table4: candidates[0].table4, mark: candidates[0].mark}
+	}
+	return policyInfo{}
+}
+
+// watchPolicyRoute периодически проверяет наличие default dev <TUN> в таблице
+// политики qWDTT и восстанавливает его при исчезновении.
+// Если политика не найдена при Apply (lastPolicyTable == 0), ищет её каждый тик.
+func (b *Backend) watchPolicyRoute(ctx context.Context) {
+	t := time.NewTicker(60 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			b.mu.Lock()
+			p := b.lastPolicy
+			pt := b.lastPolicyTable
+			b.mu.Unlock()
+			if p.TUN == "" {
+				continue
+			}
+			if pt == 0 {
+				pi := b.qwdttPolicyInfo(ctx)
+				if pi.table4 == 0 {
+					continue
+				}
+				pt = pi.table4
+				b.mu.Lock()
+				b.lastPolicyTable = pt
+				b.mu.Unlock()
+				b.log(fmt.Sprintf("policy table discovered: %d", pt))
+			}
+			out, _, err := b.Runner.Run(ctx, "ip", "route", "show", "table", strconv.Itoa(pt))
+			if err != nil {
+				b.log(fmt.Sprintf("watch: ip route show table %d: %v", pt, err))
+				continue
+			}
+			if !strings.Contains(out, "default dev "+p.TUN) {
+				if _, stderr, err := b.Runner.Run(ctx, "ip", "route", "replace", "default", "dev", p.TUN, "table", strconv.Itoa(pt)); err != nil {
+					b.log(fmt.Sprintf("watch: restore default table %d: %v %s", pt, err, stderr))
+				} else {
+					b.log(fmt.Sprintf("policy route restored: default dev %s table %d", p.TUN, pt))
+				}
+			}
+		}
+	}
+}
+
 func (b *Backend) Apply(ctx context.Context, p Policy) error {
 	if err := RejectIfForbiddenRequested(p.Slot.Table, p.Slot.Mark); err != nil {
 		return err
@@ -94,7 +230,9 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 	if p.TUN == "" {
 		p.TUN = TUNName
 	}
-	// Create owned chains only.
+
+	// Create owned chains only (для совместимости Rollback; с политикой Keenetic
+	// цепочки фактически холостые — только RETURN для локальных/endpoint).
 	chains := []string{"QWDTT_MARK", "QWDTT_BYPASS", "QWDTT_LAN"}
 	for _, c := range chains {
 		_ = b.run(ctx, "iptables", "-t", "mangle", "-N", c)
@@ -104,10 +242,20 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 		}
 	}
 
+	// Идемпотентность: сносим свои старые ip rule (pref 25090/25100).
+	for _, pref := range []string{"25090", "25100"} {
+		for i := 0; i < 16; i++ {
+			_, _, err := b.Runner.Run(ctx, "ip", "rule", "del", "pref", pref)
+			if err != nil {
+				break
+			}
+		}
+	}
+
 	mark := p.Slot.MarkHex()
 	table := fmt.Sprintf("%d", p.Slot.Table)
 
-	// Endpoint bypass (WAN / unmarked): prevent TURN recursion.
+	// Endpoint bypass: pref 100, чтобы срабатывало раньше ndm-правила 1150.
 	for _, ep := range p.EndpointHosts {
 		ip := ep
 		if host, _, err := net.SplitHostPort(ep); err == nil {
@@ -120,19 +268,19 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 			b.Rollback(ctx)
 			return err
 		}
-		if err := b.run(ctx, "ip", "rule", "add", "to", ip, "lookup", "main", "pref", "25090"); err != nil {
+		if err := b.run(ctx, "ip", "rule", "add", "to", ip, "lookup", "main", "pref", "100"); err != nil {
 			b.Rollback(ctx)
 			return err
 		}
 	}
 
-	// KeeneticOS: пробуем поднять OpkgTun0 через ndmc; если в ядре не появился —
-	// создаём напрямую через ip tuntap (fallback).
+	// KeeneticOS: поднимаем OpkgTun0 через ndmc; fallback — ip tuntap.
 	ensureTUN := func() bool {
 		_ = b.run(ctx, "/bin/ndmc", "-c", "interface OpkgTun0")
 		if p.TUNAddr != "" {
 			_ = b.run(ctx, "/bin/ndmc", "-c", "interface OpkgTun0 ip address "+p.TUNAddr)
 		}
+		_ = b.run(ctx, "/bin/ndmc", "-c", "interface OpkgTun0 ip global")
 		_ = b.run(ctx, "/bin/ndmc", "-c", "interface OpkgTun0 up")
 		for i := 0; i < 15; i++ {
 			if _, _, err := b.Runner.Run(ctx, "ip", "link", "show", "dev", p.TUN); err == nil {
@@ -140,7 +288,6 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
-		// fallback: создать напрямую через ip tuntap
 		_ = b.run(ctx, "ip", "tuntap", "add", "dev", p.TUN, "mode", "tun")
 		if p.TUNAddr != "" {
 			_ = b.run(ctx, "ip", "addr", "replace", p.TUNAddr, "dev", p.TUN)
@@ -159,6 +306,8 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 		return fmt.Errorf("TUN %s not available", p.TUN)
 	}
 
+	pi := b.qwdttPolicyInfo(ctx)
+
 	if p.MTU > 0 {
 		_ = b.run(ctx, "ip", "link", "set", "dev", p.TUN, "mtu", fmt.Sprintf("%d", p.MTU))
 	}
@@ -168,12 +317,21 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 		b.Rollback(ctx)
 		return err
 	}
+	// Default в таблицу политики qWDTT (если OpkgTun0 в ней есть).
+	if pi.table4 != 0 {
+		if _, stderr, err := b.Runner.Run(ctx, "ip", "route", "replace", "default", "dev", p.TUN, "table", strconv.Itoa(pi.table4)); err != nil {
+			b.Rollback(ctx)
+			return fmt.Errorf("ip route replace default table %d: %v %s", pi.table4, err, stderr)
+		}
+	} else {
+		b.log("qWDTT policy not found in ndm; default route in policy table not added")
+	}
 	if err := b.run(ctx, "ip", "rule", "add", "fwmark", mark, "lookup", table, "pref", "25100"); err != nil {
 		b.Rollback(ctx)
 		return err
 	}
 
-	// Hook our chain from PREROUTING — we add a jump to QWDTT_MARK, we do not flush PREROUTING.
+	// Hook our chain from PREROUTING — add jump only if absent.
 	if err := b.run(ctx, "iptables", "-t", "mangle", "-C", "PREROUTING", "-j", "QWDTT_MARK"); err != nil {
 		if err := b.run(ctx, "iptables", "-t", "mangle", "-A", "PREROUTING", "-j", "QWDTT_MARK"); err != nil {
 			b.Rollback(ctx)
@@ -184,17 +342,44 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 		b.Rollback(ctx)
 		return err
 	}
-	if err := b.run(ctx, "iptables", "-t", "mangle", "-A", "QWDTT_MARK", "-j", "MARK", "--set-xmark", mark+"/0xffffffff"); err != nil {
-		b.Rollback(ctx)
-		return err
+
+	// RETURN для локальных сетей, чтобы не заворачивать их в туннель (если
+	// в будущем появится другая логика маркировки).
+	skip := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "255.255.255.255/32"}
+	for _, dst := range skip {
+		if err := b.run(ctx, "iptables", "-t", "mangle", "-A", "QWDTT_MARK", "-d", dst, "-j", "RETURN"); err != nil {
+			b.Rollback(ctx)
+			return err
+		}
 	}
+
+	b.mu.Lock()
+	b.lastPolicy = p
+	b.lastPolicyTable = pi.table4
+	if b.watchCancel == nil {
+		wctx, cancel := context.WithCancel(context.Background())
+		b.watchCancel = cancel
+		go b.watchPolicyRoute(wctx)
+	}
+	b.mu.Unlock()
+
 	return nil
 }
 
-// Rollback removes only QWDTT_* chains, our ip rules (pref 25090/25100 and fwmark/table slot),
+// Rollback removes only QWDTT_* chains, our ip rules (pref 100/25090/25100 and fwmark/table slot),
 // and our table default. It never runs iptables -F without a QWDTT_* chain and never
 // touches the main default route or the OpkgTun interface itself.
 func (b *Backend) Rollback(ctx context.Context) error {
+	b.mu.Lock()
+	if b.watchCancel != nil {
+		b.watchCancel()
+		b.watchCancel = nil
+	}
+	pt := b.lastPolicyTable
+	b.lastPolicy = Policy{}
+	b.lastPolicyTable = 0
+	b.mu.Unlock()
+
 	var errs []string
 	b.RollbackDNS(ctx)
 	RollbackIPSets(ctx, b.Runner)
@@ -210,13 +395,16 @@ func (b *Backend) Rollback(ctx context.Context) error {
 		_, _, _ = b.Runner.Run(ctx, "iptables", "-t", "nat", "-F", c)
 		_, _, _ = b.Runner.Run(ctx, "iptables", "-t", "nat", "-X", c)
 	}
-	for _, pref := range []string{"25090", "25100"} {
+	for _, pref := range []string{"100", "25090", "25100"} {
 		for i := 0; i < 16; i++ {
 			_, _, err := b.Runner.Run(ctx, "ip", "rule", "del", "pref", pref)
 			if err != nil {
 				break
 			}
 		}
+	}
+	if pt != 0 {
+		_, _, _ = b.Runner.Run(ctx, "ip", "route", "del", "default", "dev", TUNName, "table", strconv.Itoa(pt))
 	}
 	if b.last.SlotValid() {
 		_, _, _ = b.Runner.Run(ctx, "ip", "route", "flush", "table", fmt.Sprintf("%d", b.lastTable()))
