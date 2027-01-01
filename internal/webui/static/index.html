@@ -3,57 +3,121 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="dark light">
   <title>qWDTT Router Client</title>
   <link rel="stylesheet" href="/styles.css">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect rx='8' width='32' height='32' fill='%231c3d3a'/%3E%3Cpath d='M8 18c4-8 12-8 16 0' fill='none' stroke='%23e8b86d' stroke-width='2.2' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='20' r='2.2' fill='%23e8b86d'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect rx='8' width='32' height='32' fill='%230b1220'/%3E%3Cpath d='M8 18c4-8 12-8 16 0' fill='none' stroke='%2322d3ee' stroke-width='2.4' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='20' r='2.4' fill='%2322d3ee'/%3E%3C/svg%3E">
 </head>
 <body>
-  <div id="auth" class="auth" hidden>
-    <div class="card auth-card">
-      <p class="eyebrow">Локальный веб-интерфейс</p>
-      <h1>qWDTT Router Client</h1>
-      <p class="lead" id="auth-lead">Вход в панель управления туннелем на этом роутере.</p>
-      <form id="auth-form">
-        <label>Пароль<input type="password" id="auth-password" autocomplete="current-password" required minlength="8"></label>
-        <label id="auth-password2-wrap" hidden>Повтор пароля<input type="password" id="auth-password2" minlength="8"></label>
+  <div id="auth" class="auth-screen" hidden>
+    <div class="auth-card glass">
+      <div class="brand-lg">
+        <span class="logo"></span>
+        <div>
+          <h1>qWDTT Router Client</h1>
+          <p class="muted">локальная панель управления</p>
+        </div>
+      </div>
+      <p id="auth-lead" class="muted">Введите пароль панели.</p>
+      <form id="auth-form" class="form">
+        <label class="field"><span>Пароль</span>
+          <input type="password" id="auth-password" autocomplete="current-password" required minlength="8">
+        </label>
+        <label class="field" id="auth-password2-wrap" hidden><span>Повтор пароля</span>
+          <input type="password" id="auth-password2" minlength="8">
+        </label>
         <button type="submit" class="btn primary" id="auth-submit">Войти</button>
         <p class="error" id="auth-error" hidden></p>
       </form>
-      <p class="fine">Адрес этой панели: LAN-интерфейс роутера, порт 8787. Это <strong>не</strong> интерфейс KeeneticOS.</p>
+      <p class="fine">Это не интерфейс KeeneticOS. Панель работает локально на роутере.</p>
     </div>
   </div>
 
-  <div id="app" hidden>
-    <header class="top">
-      <button type="button" class="nav-toggle" id="nav-toggle" aria-label="Меню">☰</button>
-      <div class="brand">
-        <span class="logo" aria-hidden="true"></span>
-        <div>
-          <strong>qWDTT Router Client</strong>
-          <span class="tag">локальная панель</span>
-        </div>
+  <div id="app" class="app-shell" hidden>
+    <aside class="sidebar glass">
+      <div class="sidebar-head">
+        <span class="logo"></span>
+        <div class="brand"><strong>qWDTT</strong><small>Router Client</small></div>
       </div>
-      <div class="top-status" id="top-status">—</div>
-    </header>
-    <div class="shell">
-      <nav class="side" id="side">
-        <a href="#/dashboard" data-page="dashboard">Обзор</a>
-        <a href="#/profiles" data-page="profiles">Профили</a>
-        <a href="#/servers" data-page="servers">Серверы</a>
-        <a href="#/devices" data-page="devices">Устройства</a>
-        <a href="#/routing" data-page="routing">Маршрутизация</a>
-        <a href="#/dns" data-page="dns">DNS</a>
-        <a href="#/logs" data-page="logs">Журнал</a>
-        <a href="#/settings" data-page="settings">Настройки</a>
-        <button type="button" class="btn ghost" id="logout">Выйти</button>
+      <nav class="nav" id="nav">
+        <button class="nav-item active" data-section="profiles">Профиль и сервер</button>
+        <button class="nav-item" data-section="routing">Маршрутизация</button>
+        <button class="nav-item" data-section="dns">DNS</button>
+        <button class="nav-item" data-section="logs">Журнал</button>
+        <button class="nav-item" data-section="settings">Настройки</button>
       </nav>
-      <main id="main" class="main"></main>
+      <div class="sidebar-foot">
+        <button class="btn ghost" id="theme-toggle">🌓</button>
+        <button class="btn ghost" id="logout">Выйти</button>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar glass">
+        <div class="top-status" id="top-status">—</div>
+        <div class="top-actions">
+          <button class="btn primary" id="btn-connect-top">Подключить</button>
+          <button class="btn" id="btn-disconnect-top">Отключить</button>
+        </div>
+      </header>
+
+      <section class="content metrics">
+        <div class="grid">
+          <div class="card" id="card-state"></div>
+          <div class="card" id="card-traffic"></div>
+          <div class="card" id="card-session"></div>
+        </div>
+      </section>
+
+      <main class="content">
+        <section class="panel" data-panel="profiles">
+          <div class="card">
+            <div class="section-head">
+              <h2>Профиль и сервер</h2>
+              <div class="row">
+                <button class="btn small" data-action="add-profile">+ Профиль</button>
+                <button class="btn small" data-action="add-server">+ Сервер</button>
+              </div>
+            </div>
+            <div id="profile-server-list" class="muted">Загрузка…</div>
+          </div>
+        </section>
+
+        <section class="panel" data-panel="routing" hidden>
+          <div class="card"><h2>Маршрутизация</h2><div id="routing-container" class="muted">Загрузка…</div></div>
+        </section>
+
+        <section class="panel" data-panel="dns" hidden>
+          <div class="card"><h2>DNS</h2><div id="dns-container" class="muted">Загрузка…</div></div>
+        </section>
+
+        <section class="panel" data-panel="logs" hidden>
+          <div class="card">
+            <div class="section-head">
+              <h2>Журнал</h2>
+              <div class="row">
+                <select id="log-source" class="btn">
+                  <option value="app">Приложение</option>
+                  <option value="audit">Аудит</option>
+                  <option value="core">Ядро</option>
+                </select>
+                <button class="btn small" data-action="refresh-logs">Обновить</button>
+              </div>
+            </div>
+            <div id="logs-list" class="muted">Загрузка…</div>
+          </div>
+        </section>
+
+        <section class="panel" data-panel="settings" hidden>
+          <div class="card"><h2>Настройки</h2><div id="settings-container" class="muted">Загрузка…</div></div>
+        </section>
+      </main>
+
+      <footer class="foot">qWDTT Router Client · <span id="origin-label"></span></footer>
     </div>
-    <footer class="foot">
-      Отдельный локальный Web UI клиента qWDTT (<span id="origin-label"></span>). Не является интерфейсом KeeneticOS и не выдаёт себя за него.
-    </footer>
   </div>
+
+  <div id="modal-root"></div>
   <script src="/app.js"></script>
 </body>
 </html>

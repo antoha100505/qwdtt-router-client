@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,10 +61,32 @@ func Start(ctx context.Context, cfg RunConfig) error {
 	if strings.TrimSpace(cfg.Password) == "" {
 		return fmt.Errorf("password is required")
 	}
+
+	// Включаем дисковый кэш VK Teams, чтобы не регистрировать нового гостя
+	// на каждом старте/переподключении и не упираться в лимит registrations.
+	dataDir := os.Getenv("QWDTT_DATA_DIR")
+	if dataDir == "" {
+		dataDir = "/opt/etc/qwdtt-router"
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		log.Printf("[TEAMS] cache dir %s: %v", dataDir, err)
+	}
+	setTeamsCacheFile(filepath.Join(dataDir, "teams-creds.json"))
+	enableTeamsUseTracking()
+
+	vkAuth := cfg.VKAuth
+	if vkAuth == "" {
+		vkAuth = "teams"
+	}
+
 	hashes := cfg.Hashes
-	if len(hashes) == 0 {
+	if len(hashes) == 0 && vkAuth != "teams" {
 		return fmt.Errorf("at least one VK hash is required")
 	}
+	if len(hashes) == 0 {
+		hashes = []string{"teams"}
+	}
+
 	deviceID := cfg.DeviceID
 	if deviceID == "" {
 		deviceID = "qwdtt-router"
@@ -71,7 +95,7 @@ func Start(ctx context.Context, cfg RunConfig) error {
 	if listen == "" {
 		listen = defaultListen
 	}
-	tunName := "opkgtun0"
+	tunName := cfg.TunName
 	if tunName == "" {
 		tunName = "opkgtun0"
 	}
@@ -108,11 +132,8 @@ func Start(ctx context.Context, cfg RunConfig) error {
 
 	setupGlobalResolver(dns)
 	setCaptchaMode(cfg.CaptchaMode)
-	vkAuth := cfg.VKAuth
-	if vkAuth == "" {
-		vkAuth = "teams"
-	}
 	setVkAuthMode(vkAuth)
+
 	anon := cfg.VKAnonPath
 	if anon == "" {
 		anon = "vkcalls"
@@ -328,5 +349,3 @@ func Start(ctx context.Context, cfg RunConfig) error {
 	}
 	return ctx.Err()
 }
-
-

@@ -62,7 +62,9 @@ func (p Profile) Validate() error {
 	if p.Password == "" {
 		return errf("password is required")
 	}
-	if len(p.Hashes) == 0 {
+	// Хеши обязательны только для режима anonymous/legacy.
+	// Для VK Teams (mode raw / wireguard) хеши не требуются.
+	if len(p.Hashes) == 0 && p.Mode != "raw" && p.Mode != "wireguard" {
 		return errf("hashes is required")
 	}
 	if p.DTLSPort < 0 || p.DTLSPort > 65535 {

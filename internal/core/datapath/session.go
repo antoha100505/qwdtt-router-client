@@ -54,10 +54,15 @@ type obfsDirectConn struct {
 	wrapKey    []byte
 	cfg        *ObfsConfig
 	writeState *ObfsState
+	buf        []byte
 }
 
 func (c *obfsDirectConn) Read(b []byte) (int, error) {
-	wire := make([]byte, len(b)+80) // RTP-заголовок(12) + AEAD tag + padding
+	need := len(b) + 80 // RTP-заголовок(12) + AEAD tag + padding
+	if len(c.buf) < need {
+		c.buf = make([]byte, need)
+	}
+	wire := c.buf[:need]
 	for {
 		n, _, err := c.relay.ReadFrom(wire)
 		if err != nil {
@@ -300,6 +305,7 @@ func RunSession(
 			wrapKey:    tp.WrapKey,
 			cfg:        obfsCfg,
 			writeState: obfsWriteState,
+			buf:        make([]byte, readBufSize+80),
 		}
 		log.Printf("[ВОРКЕР #%d] [ПРЯМОЙ] Без DTLS, только RTP-obfs AEAD ✓", sessionID)
 	} else {
@@ -489,6 +495,7 @@ func RunSession(
 	}
 
 	log.Printf("[ВОРКЕР #%d] [READY] Туннель готов к работе ✓", sessionID)
+	confirmTeamsStored(getCacheID(creds.CacheStreamID))
 
 	// Регистрация в диспетчере
 	slot := &WorkerSlot{

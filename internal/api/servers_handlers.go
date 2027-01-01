@@ -27,7 +27,6 @@ func (s *Server) allServers(profileID string) []servers.Server {
 			continue
 		}
 		sv := servers.FromProfile(p)
-		// extra servers may override the synthesized one
 		out = append(out, sv)
 	}
 	for _, sv := range s.loadExtraServers() {
@@ -108,7 +107,6 @@ func (s *Server) handleServerActivate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// mark this server/profile active
 	list := s.loadProfiles()
 	for i, p := range list {
 		if p.ID == sv.ProfileID {
@@ -208,6 +206,10 @@ func (s *Server) handleServerPatch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, sv.Public())
 }
 
+// handleServerDelete удаляет сервер всегда: из servers.json и, если сервер
+// синтезирован из профиля, очищает привязку в профиле (Host/DTLSPort/WGPort).
+// Активное подключение при этом не блокирует удаление: сервер просто исчезает
+// из списка, а текущая сессия продолжает работать до переподключения.
 func (s *Server) handleServerDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	sv, ok := s.findServer(id)
@@ -215,25 +217,8 @@ func (s *Server) handleServerDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, "not_found", "server not found", nil)
 		return
 	}
-	st := s.mgr.Snapshot()
-	if (st.State == "CONNECTED" || st.State == "STARTING" || st.State == "DEGRADED" || st.State == "RECONNECTING") && st.ServerHost == sv.Host {
-		writeError(w, r, "conflict", "cannot delete the active server while connected", nil)
-		return
-	}
-	// synthesized servers from a profile cannot leave the profile empty
-	if strings.HasPrefix(id, "srv-") && !strings.Contains(id, "srv-"+sv.ProfileID) {
-		// extra
-	}
-	remaining := 0
-	for _, x := range s.allServers(sv.ProfileID) {
-		if x.ID != id {
-			remaining++
-		}
-	}
-	if remaining == 0 {
-		writeError(w, r, "conflict", "cannot delete the last server of a profile", nil)
-		return
-	}
+
+	// 1. Убираем из extra servers.json
 	var out []servers.Server
 	for _, x := range s.loadExtraServers() {
 		if x.ID == id {
@@ -248,6 +233,30 @@ func (s *Server) handleServerDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, "internal_error", err.Error(), nil)
 		return
 	}
+
+	// 2. Если сервер синтезирован из профиля (или совпадает по profileId+host+port) —
+	// очищаем привязку в профиле, чтобы он не возвращался в списке.
+	profilesList := s.loadProfiles()
+	changed := false
+	for i, p := range profilesList {
+		if p.ID != sv.ProfileID {
+			continue
+		}
+		if p.Host == sv.Host && (p.DTLSPort == sv.DTLSPort || sv.DTLSPort == 0) {
+			profilesList[i].Host = ""
+			profilesList[i].DTLSPort = 0
+			profilesList[i].WGPort = 0
+			profilesList[i].Active = false
+			changed = true
+		}
+	}
+	if changed {
+		if err := s.saveProfiles(profilesList); err != nil {
+			writeError(w, r, "internal_error", err.Error(), nil)
+			return
+		}
+	}
+
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -264,7 +273,6 @@ func (s *Server) handleServerHashes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, "validation_error", "value is required", nil)
 		return
 	}
-	// Reuse the parser: a fake qwdtt link to normalize the hash.
 	link := "qwdtt://config?peer=127.0.0.1:56000&pass=x&hashes=" + req.Value
 	parsed, err := profiles.ParseLink(link)
 	if err != nil || len(parsed.Hashes) == 0 {
@@ -281,7 +289,6 @@ func (s *Server) handleServerHashes(w http.ResponseWriter, r *http.Request) {
 	sv.Hashes = append(sv.Hashes, hash)
 	sv.UpdatedAt = time.Now().UTC()
 	s.upsertExtra(sv)
-	// keep profile hashes in sync when this is the profile's server
 	list := s.loadProfiles()
 	for i, p := range list {
 		if p.ID == sv.ProfileID {

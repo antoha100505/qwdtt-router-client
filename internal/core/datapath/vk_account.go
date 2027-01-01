@@ -48,9 +48,14 @@ func init() {
 // TurnCredsResultChan receives TURN credentials from Android stdin handler.
 var TurnCredsResultChan = make(chan turnCredsPayload, 1)
 
+// setVkAuthMode принимает anonymous / account / teams (регистр и пробелы не важны).
+// Неизвестное значение → account (как раньше).
 func setVkAuthMode(mode string) string {
 	mode = strings.ToLower(strings.TrimSpace(mode))
-	if mode != "anonymous" {
+	switch mode {
+	case "anonymous", "account", "teams":
+		// ok
+	default:
 		mode = "account"
 	}
 	vkAuthModeValue.Store(mode)
@@ -177,11 +182,11 @@ func handleTurnCredsStdinLine(line string) {
 		log.Printf("[VK Auth] TURN_CREDS rejected: empty fields for link %s", link)
 		return
 	}
-		injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
-		normalized := turnURLsToAddresses(payload.URLs)
-		payload.URLs = cloneStringSlice(normalized)
-		drainTurnCredsResult()
-		TurnCredsResultChan <- payload
+	injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
+	normalized := turnURLsToAddresses(payload.URLs)
+	payload.URLs = cloneStringSlice(normalized)
+	drainTurnCredsResult()
+	TurnCredsResultChan <- payload
 	log.Printf("[VK Auth] Account TURN creds received for link %s (urls=%d)", link, len(payload.URLs))
 }
 
