@@ -55,6 +55,9 @@ type obfsDirectConn struct {
 	cfg        *ObfsConfig
 	writeState *ObfsState
 	buf        []byte
+	// writeMu: Writer и DISCONNECT_RAW пишут из разных горутин, а счётчик
+	// nonce и буфер в writeState общие.
+	writeMu sync.Mutex
 }
 
 func (c *obfsDirectConn) Read(b []byte) (int, error) {
@@ -80,6 +83,8 @@ func (c *obfsDirectConn) Read(b []byte) (int, error) {
 }
 
 func (c *obfsDirectConn) Write(b []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	wrapped, err := obfsWrapPacket(c.wrapKey, b, c.cfg, c.writeState)
 	if err != nil {
 		return 0, err

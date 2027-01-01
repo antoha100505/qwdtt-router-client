@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -26,11 +27,25 @@ func (r ExecRunner) Run(ctx context.Context, name string, args ...string) (strin
 	ctx, cancel := context.WithTimeout(ctx, to)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	// ndmc — системная программа KeeneticOS: с библиотеками Entware она падает.
+	if name == "/bin/ndmc" {
+		cmd.Env = withoutLDPath(os.Environ())
+	}
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
 	err := cmd.Run()
 	return out.String(), errb.String(), err
+}
+
+func withoutLDPath(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, e := range env {
+		if !strings.HasPrefix(e, "LD_LIBRARY_PATH=") && !strings.HasPrefix(e, "LD_PRELOAD=") {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // ScriptedRunner is used in unit tests.

@@ -1,6 +1,8 @@
 module github.com/samur005/qwdtt-router-client
 
-go 1.25.0
+go 1.24.1
+
+toolchain go1.24.7
 
 require (
 	github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5
@@ -37,3 +39,13 @@ require (
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 	gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c // indirect
 )
+
+replace golang.org/x/crypto => golang.org/x/crypto v0.37.0
+
+replace golang.org/x/net => golang.org/x/net v0.50.0
+
+replace golang.org/x/sys => golang.org/x/sys v0.41.0
+
+replace github.com/cbeuw/connutil => github.com/cbeuw/connutil v0.0.0-20200411215123-966bfaa51ee3
+
+replace golang.org/x/text => golang.org/x/text v0.34.0

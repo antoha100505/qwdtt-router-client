@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -115,12 +116,60 @@ func (b *Backend) policyTablesFromRules(ctx context.Context) []int {
 			}
 		}
 	}
-	b.log(fmt.Sprintf("policy tables from ip rule: %v", tables))
 	return tables
 }
 
-func (b *Backend) applyPolicyDefaultRoutes(ctx context.Context, tunName string) {
+// policyNameFile содержит имя политики Keenetic (например Policy1), трафик
+// которой идёт в туннель. Чужие политики (AWG и т.п.) не трогаем.
+const policyNameFile = "/opt/etc/qwdtt-router/policy"
+
+// policyTable ищет table4 политики name в выводе "show ip policy".
+func policyTable(out, name string) int {
+	found := false
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if i := strings.Index(line, "name = "); i >= 0 && strings.Contains(line, "policy") {
+			rest := strings.FieldsFunc(line[i+len("name = "):], func(r rune) bool { return r == ',' || r == ':' || r == ' ' || r == '\r' })
+			found = len(rest) > 0 && rest[0] == name
+			continue
+		}
+		if found && len(f) >= 2 && f[0] == "table4:" {
+			t, _ := strconv.Atoi(f[1])
+			return t
+		}
+	}
+	return 0
+}
+
+// targetTables возвращает таблицу только выбранной политики. Нет файла - пусто.
+func (b *Backend) targetTables(ctx context.Context) []int {
+	data, err := os.ReadFile(policyNameFile)
+	name := strings.TrimSpace(string(data))
+	if err != nil || name == "" {
+		return nil
+	}
+	// В файле имя политики (Policy1) или номер таблицы (4099). Номер может
+	// смениться после перезагрузки, поэтому имя надёжнее.
+	want, numErr := strconv.Atoi(name)
+	if numErr != nil {
+		out, stderr, err := b.Runner.Run(ctx, "/bin/ndmc", "-c", "show ip policy")
+		if err != nil {
+			b.log(fmt.Sprintf("show ip policy: %v %s", err, stderr))
+			return nil
+		}
+		want = policyTable(out, name)
+	}
+	// таблица должна реально присутствовать в ip rule
 	for _, t := range b.policyTablesFromRules(ctx) {
+		if t == want {
+			return []int{t}
+		}
+	}
+	return nil
+}
+
+func (b *Backend) applyPolicyDefaultRoutes(ctx context.Context, tunName string) {
+	for _, t := range b.targetTables(ctx) {
 		if _, stderr, err := b.Runner.Run(ctx, "ip", "route", "replace", "default", "dev", tunName, "table", strconv.Itoa(t)); err != nil {
 			b.log(fmt.Sprintf("policy route table %d: %v %s", t, err, stderr))
 		} else {
@@ -146,7 +195,7 @@ func (b *Backend) watchPolicyRoute(ctx context.Context) {
 			if p.TUN == "" {
 				continue
 			}
-			for _, tbl := range b.policyTablesFromRules(ctx) {
+			for _, tbl := range b.targetTables(ctx) {
 				out, _, err := b.Runner.Run(ctx, "ip", "route", "show", "table", strconv.Itoa(tbl))
 				if err != nil {
 					continue
@@ -284,6 +333,7 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 		wctx, cancel := context.WithCancel(context.Background())
 		b.watchCancel = cancel
 		go b.watchPolicyRoute(wctx)
+		b.log("policy route watch started")
 	}
 	b.mu.Unlock()
 

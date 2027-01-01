@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"net/http"
+	"net/http/pprof"
 	"strings"
 	"sync"
 	"time"
@@ -28,11 +29,11 @@ type Server struct {
 	stats  *stats.Counters
 	client *http.Client
 
-	dns        *dns.Manager
-	devices    *devices.Manager
-	collector  *stats.Collector
-	backend    *keenetic.Backend
-	started    time.Time
+	dns       *dns.Manager
+	devices   *devices.Manager
+	collector *stats.Collector
+	backend   *keenetic.Backend
+	started   time.Time
 
 	sessMu    sync.Mutex
 	sessions  map[string]*session
@@ -135,6 +136,15 @@ func (s *Server) settings() Settings {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+
+	// --- pprof (временно, для профилирования; убрать после снятия профиля) ---
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	// --- /pprof ---
+
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/auth/setup-required", s.handleSetupRequired)
 	mux.HandleFunc("POST /api/v1/auth/setup", s.handleSetup)

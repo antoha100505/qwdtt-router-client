@@ -10,25 +10,30 @@ import (
 	"time"
 )
 
-var pktPool = sync.Pool{
-	New: func() interface{} {
-		return make([]byte, 2048)
-	},
-}
+// pktFree - список свободных буферов. sync.Pool со срезами выделяет память
+// на каждый Put (заголовок среза уходит в кучу), канал этого не делает.
+var pktFree = make(chan []byte, 1024)
 
 func getPktBuf(size int) []byte {
-	b := pktPool.Get().([]byte)
-	if cap(b) < size {
-		b = make([]byte, size)
+	if size <= 2048 {
+		select {
+		case b := <-pktFree:
+			return b[:size]
+		default:
+			return make([]byte, size, 2048)
+		}
 	}
-	return b[:size]
+	return make([]byte, size)
 }
 
 func putPktBuf(b []byte) {
 	if cap(b) < 2048 {
 		return
 	}
-	pktPool.Put(b[:cap(b)])
+	select {
+	case pktFree <- b[:cap(b)]:
+	default:
+	}
 }
 
 const (
@@ -259,7 +264,7 @@ func (d *Dispatcher) readLoop() {
 
 		if d.tunFile != nil {
 			c := atomic.AddUint64(&d.tunReadCount, 1)
-			if c%200 == 0 {
+			if c%20000 == 0 {
 				rawDiagf("readLoop: прочитано из TUN=%d отправлено=%d дропнуто=%d",
 					c, atomic.LoadUint64(&d.tunSentCount), atomic.LoadUint64(&d.tunDroppedCount))
 			}
