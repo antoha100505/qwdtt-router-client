@@ -73,7 +73,7 @@ func Start(ctx context.Context, cfg RunConfig) error {
 	}
 	tunName := cfg.TunName
 	if tunName == "" {
-		tunName = "qwdtt0"
+		tunName = "opkgtun0"
 	}
 	lan := cfg.LANInterface
 	if lan == "" {
