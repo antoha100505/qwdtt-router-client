@@ -35,3 +35,6 @@ tmp-data/
 patch_firewall.ps1
 patch_mark.ps1
 qwdtt-router-mipsel
+patch_firewall.ps1
+patch_mark.ps1
+qwdtt-router-mipsel
