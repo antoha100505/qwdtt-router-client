@@ -32,3 +32,6 @@ tmp-data/
 *.key
 .env
 .env.*
+patch_firewall.ps1
+patch_mark.ps1
+qwdtt-router-mipsel
