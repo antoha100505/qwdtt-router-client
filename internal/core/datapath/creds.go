@@ -230,6 +230,14 @@ func vkDelayRandom(minMs, maxMs int) {
 // ─── Cached credential fetcher ───
 
 func getVkCredsCached(ctx context.Context, link string, streamID int) (string, string, []string, error) {
+	if getVkAuthMode() == "teams" {
+		creds, err := fetchTeamsCredentials(ctx, link, streamID)
+		if err != nil {
+			return "", "", nil, err
+		}
+		return creds.Username, creds.Password, creds.ServerAddrs, nil
+	}
+
 	cache := getStreamCache(streamID)
 	cacheID := getCacheID(streamID)
 
@@ -773,7 +781,7 @@ func turnURLsToAddresses(urls []string) []string {
 // ─── GetCreds returns TURN credentials for a given stream ───
 
 func GetCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {
-	return getVkCredsCached(ctx, link, streamID)
+	return getCredsTeamsAware(ctx, link, streamID)
 }
 
 // ─── DNS dialer setup ───

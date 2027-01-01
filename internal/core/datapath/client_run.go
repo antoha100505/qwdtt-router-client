@@ -71,7 +71,7 @@ func Start(ctx context.Context, cfg RunConfig) error {
 	if listen == "" {
 		listen = defaultListen
 	}
-	tunName := cfg.TunName
+	tunName := "opkgtun0"
 	if tunName == "" {
 		tunName = "opkgtun0"
 	}
@@ -110,7 +110,7 @@ func Start(ctx context.Context, cfg RunConfig) error {
 	setCaptchaMode(cfg.CaptchaMode)
 	vkAuth := cfg.VKAuth
 	if vkAuth == "" {
-		vkAuth = "anonymous"
+		vkAuth = "teams"
 	}
 	setVkAuthMode(vkAuth)
 	anon := cfg.VKAnonPath
@@ -328,3 +328,5 @@ func Start(ctx context.Context, cfg RunConfig) error {
 	}
 	return ctx.Err()
 }
+
+

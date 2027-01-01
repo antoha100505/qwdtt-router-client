@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 )
 
 // Policy describes resources this client is allowed to create.
@@ -96,10 +97,8 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 	// Create owned chains only.
 	chains := []string{"QWDTT_MARK", "QWDTT_BYPASS", "QWDTT_LAN"}
 	for _, c := range chains {
-		_ = b.run(ctx, "iptables", "-t", "mangle", "-N", c) // exists is ok; ignore via best-effort
-		// flush only our chain
+		_ = b.run(ctx, "iptables", "-t", "mangle", "-N", c)
 		if err := b.run(ctx, "iptables", "-t", "mangle", "-F", c); err != nil {
-			// if -N failed because it exists, -F should work; if both fail, rollback
 			b.Rollback(ctx)
 			return err
 		}
@@ -115,7 +114,7 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 			ip = host
 		}
 		if net.ParseIP(ip) == nil {
-			continue // domains need ipset after DNS; skipped at this stage if unresolved
+			continue
 		}
 		if err := b.run(ctx, "iptables", "-t", "mangle", "-A", "QWDTT_BYPASS", "-d", ip, "-j", "RETURN"); err != nil {
 			b.Rollback(ctx)
@@ -127,16 +126,39 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 		}
 	}
 
-	if p.TUNAddr != "" {
-		if err := b.run(ctx, "ip", "addr", "replace", p.TUNAddr, "dev", p.TUN); err != nil {
-			b.Rollback(ctx)
-			return err
+	// KeeneticOS: пробуем поднять OpkgTun0 через ndmc; если в ядре не появился —
+	// создаём напрямую через ip tuntap (fallback).
+	ensureTUN := func() bool {
+		_ = b.run(ctx, "/bin/ndmc", "-c", "interface OpkgTun0")
+		if p.TUNAddr != "" {
+			_ = b.run(ctx, "/bin/ndmc", "-c", "interface OpkgTun0 ip address "+p.TUNAddr)
 		}
+		_ = b.run(ctx, "/bin/ndmc", "-c", "interface OpkgTun0 up")
+		for i := 0; i < 15; i++ {
+			if _, _, err := b.Runner.Run(ctx, "ip", "link", "show", "dev", p.TUN); err == nil {
+				return true
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		// fallback: создать напрямую через ip tuntap
+		_ = b.run(ctx, "ip", "tuntap", "add", "dev", p.TUN, "mode", "tun")
+		if p.TUNAddr != "" {
+			_ = b.run(ctx, "ip", "addr", "replace", p.TUNAddr, "dev", p.TUN)
+		}
+		_ = b.run(ctx, "ip", "link", "set", "dev", p.TUN, "up")
+		for i := 0; i < 15; i++ {
+			if _, _, err := b.Runner.Run(ctx, "ip", "link", "show", "dev", p.TUN); err == nil {
+				return true
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		return false
 	}
-	if err := b.run(ctx, "ip", "link", "set", "dev", p.TUN, "up"); err != nil {
+	if !ensureTUN() {
 		b.Rollback(ctx)
-		return err
+		return fmt.Errorf("TUN %s not available", p.TUN)
 	}
+
 	if p.MTU > 0 {
 		_ = b.run(ctx, "ip", "link", "set", "dev", p.TUN, "mtu", fmt.Sprintf("%d", p.MTU))
 	}
@@ -162,15 +184,18 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 		b.Rollback(ctx)
 		return err
 	}
+	if err := b.run(ctx, "iptables", "-t", "mangle", "-A", "QWDTT_MARK", "-j", "MARK", "--set-xmark", mark+"/0xffffffff"); err != nil {
+		b.Rollback(ctx)
+		return err
+	}
 	return nil
 }
 
 // Rollback removes only QWDTT_* chains, our ip rules (pref 25090/25100 and fwmark/table slot),
 // and our table default. It never runs iptables -F without a QWDTT_* chain and never
-// touches the main default route.
+// touches the main default route or the OpkgTun interface itself.
 func (b *Backend) Rollback(ctx context.Context) error {
 	var errs []string
-	// Best-effort delete of jumps and chains.
 	b.RollbackDNS(ctx)
 	RollbackIPSets(ctx, b.Runner)
 	for _, hook := range []string{"PREROUTING", "FORWARD", "OUTPUT"} {
@@ -185,9 +210,7 @@ func (b *Backend) Rollback(ctx context.Context) error {
 		_, _, _ = b.Runner.Run(ctx, "iptables", "-t", "nat", "-F", c)
 		_, _, _ = b.Runner.Run(ctx, "iptables", "-t", "nat", "-X", c)
 	}
-	// delete rules that mention our marks/tables from last apply, plus known prefs
 	for _, pref := range []string{"25090", "25100"} {
-		// may need several deletes
 		for i := 0; i < 16; i++ {
 			_, _, err := b.Runner.Run(ctx, "ip", "rule", "del", "pref", pref)
 			if err != nil {
