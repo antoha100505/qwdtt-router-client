@@ -148,8 +148,6 @@ func (b *Backend) targetTables(ctx context.Context) []int {
 	if err != nil || name == "" {
 		return nil
 	}
-	// В файле имя политики (Policy1) или номер таблицы (4099). Номер может
-	// смениться после перезагрузки, поэтому имя надёжнее.
 	want, numErr := strconv.Atoi(name)
 	if numErr != nil {
 		out, stderr, err := b.Runner.Run(ctx, "/bin/ndmc", "-c", "show ip policy")
@@ -159,7 +157,6 @@ func (b *Backend) targetTables(ctx context.Context) []int {
 		}
 		want = policyTable(out, name)
 	}
-	// таблица должна реально присутствовать в ip rule
 	for _, t := range b.policyTablesFromRules(ctx) {
 		if t == want {
 			return []int{t}
@@ -222,7 +219,7 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 	}
 	b.log(fmt.Sprintf("apply: tun=%s slotTable=%d mark=%s", p.TUN, p.Slot.Table, p.Slot.MarkHex()))
 
-	chains := []string{"QWDTT_MARK", "QWDTT_BYPASS", "QWDTT_LAN"}
+	chains := []string{"QWDTT_MARK", "QWDTT_BYPASS", "QWDTT_LAN", "QWDTT_OUT_BYPASS"}
 	for _, c := range chains {
 		_ = b.run(ctx, "iptables", "-t", "mangle", "-N", c)
 		if err := b.run(ctx, "iptables", "-t", "mangle", "-F", c); err != nil {
@@ -231,7 +228,7 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 		}
 	}
 
-	for _, pref := range []string{"25090", "25100"} {
+	for _, pref := range []string{"100", "25090", "25100"} {
 		for i := 0; i < 16; i++ {
 			_, _, err := b.Runner.Run(ctx, "ip", "rule", "del", "pref", pref)
 			if err != nil {
@@ -243,6 +240,9 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 	mark := p.Slot.MarkHex()
 	table := fmt.Sprintf("%d", p.Slot.Table)
 
+	// Важно: EndpointHosts (48.102.230.100 и т.п.) НЕ добавляем в PREROUTING bypass
+	// и НЕ создаём ip rule ... lookup main — иначе LAN-трафик к этому IP (SSH/Mini App)
+	// уйдёт в WAN мимо туннеля. Для трафика самого роутера (OUTPUT) делаем отдельный bypass.
 	for _, ep := range p.EndpointHosts {
 		ip := ep
 		if host, _, err := net.SplitHostPort(ep); err == nil {
@@ -251,11 +251,7 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 		if net.ParseIP(ip) == nil {
 			continue
 		}
-		if err := b.run(ctx, "iptables", "-t", "mangle", "-A", "QWDTT_BYPASS", "-d", ip, "-j", "RETURN"); err != nil {
-			b.Rollback(ctx)
-			return err
-		}
-		if err := b.run(ctx, "ip", "rule", "add", "to", ip, "lookup", "main", "pref", "100"); err != nil {
+		if err := b.run(ctx, "iptables", "-t", "mangle", "-A", "QWDTT_OUT_BYPASS", "-d", ip, "-j", "RETURN"); err != nil {
 			b.Rollback(ctx)
 			return err
 		}
@@ -308,6 +304,7 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 		return err
 	}
 
+	// LAN -> маркировка
 	if err := b.run(ctx, "iptables", "-t", "mangle", "-C", "PREROUTING", "-j", "QWDTT_MARK"); err != nil {
 		if err := b.run(ctx, "iptables", "-t", "mangle", "-A", "PREROUTING", "-j", "QWDTT_MARK"); err != nil {
 			b.Rollback(ctx)
@@ -317,6 +314,14 @@ func (b *Backend) Apply(ctx context.Context, p Policy) error {
 	if err := b.run(ctx, "iptables", "-t", "mangle", "-A", "QWDTT_MARK", "-j", "QWDTT_BYPASS"); err != nil {
 		b.Rollback(ctx)
 		return err
+	}
+
+	// OUTPUT -> bypass только для локального трафика к серверам (TURN/VPS)
+	if err := b.run(ctx, "iptables", "-t", "mangle", "-C", "OUTPUT", "-j", "QWDTT_OUT_BYPASS"); err != nil {
+		if err := b.run(ctx, "iptables", "-t", "mangle", "-A", "OUTPUT", "-j", "QWDTT_OUT_BYPASS"); err != nil {
+			b.Rollback(ctx)
+			return err
+		}
 	}
 
 	skip := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "255.255.255.255/32"}
@@ -355,9 +360,10 @@ func (b *Backend) Rollback(ctx context.Context) error {
 	RollbackIPSets(ctx, b.Runner)
 	for _, hook := range []string{"PREROUTING", "FORWARD", "OUTPUT"} {
 		_, _, _ = b.Runner.Run(ctx, "iptables", "-t", "mangle", "-D", hook, "-j", "QWDTT_MARK")
+		_, _, _ = b.Runner.Run(ctx, "iptables", "-t", "mangle", "-D", hook, "-j", "QWDTT_OUT_BYPASS")
 		_, _, _ = b.Runner.Run(ctx, "iptables", "-t", "filter", "-D", hook, "-j", "QWDTT_LAN")
 	}
-	for _, c := range []string{"QWDTT_MARK", "QWDTT_BYPASS", "QWDTT_LAN", "QWDTT_PRE", "QWDTT_DNS", "QWDTT_SRC_VPN"} {
+	for _, c := range []string{"QWDTT_MARK", "QWDTT_BYPASS", "QWDTT_LAN", "QWDTT_OUT_BYPASS", "QWDTT_PRE", "QWDTT_DNS", "QWDTT_SRC_VPN"} {
 		_, _, _ = b.Runner.Run(ctx, "iptables", "-t", "mangle", "-F", c)
 		_, _, _ = b.Runner.Run(ctx, "iptables", "-t", "mangle", "-X", c)
 		_, _, _ = b.Runner.Run(ctx, "iptables", "-t", "filter", "-F", c)
