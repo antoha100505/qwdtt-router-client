@@ -19,7 +19,7 @@ var (
 	MarkPool       = []uint32{0x5144, 0x5145, 0x5146, 0x5147, 0x5148, 0x5149, 0x514a, 0x514b, 0x514c, 0x514d, 0x514e, 0x514f}
 
 	ChainPrefix = "QWDTT_"
-	TUNName     = "qwdtt0"
+	TUNName     = "opkgtun0"
 )
 
 type Occupancy struct {
