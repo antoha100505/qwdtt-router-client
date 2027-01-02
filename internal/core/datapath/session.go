@@ -27,12 +27,10 @@ const (
 	readBufSize        = 1600
 	socketBufSize      = 625 * 1024
 	keepaliveByte      = 0xFF // keepalive marker (DTLS-level или прямой obfs-кадр)
-	// keepaliveInterval: 1с (как у референсного клиента) — агрессивнее держит
-	// TURN permission/NAT-маппинг "тёплым" на каждом из 18-108 relay-сокетов
-	// сессии, чем прежние 15с/5с.
+	// keepaliveInterval: 10с — держит TURN permission/NAT-маппинг "тёплым"
+	// на каждом из relay-сокетов сессии.
 	keepaliveInterval = 10 * time.Second
-	// keepaliveMinSize/keepaliveMaxSize: keepalive-пакет теперь не
-	// фиксированного размера (было 1 байт постоянно) — случайная длина
+	// keepaliveMinSize/keepaliveMaxSize: keepalive-пакет случайной длины
 	// 25-44 байта имитирует "тишину" OPUS в реальном звонке; постоянный
 	// размер через равные интервалы — легко узнаваемый паттерн для DPI.
 	keepaliveMinSize = 25
@@ -129,15 +127,12 @@ type connectedUDPConn struct{ *net.UDPConn }
 func (c *connectedUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) { return c.Write(p) }
 
 // dialTURNConn открывает сокет до TURN-сервера и оборачивает его в
-// net.PacketConn, которого ждёт turn.ClientConfig.Conn. По умолчанию — UDP
-// (как раньше). Если tcp=true, поднимает обычное TCP-соединение и
-// оборачивает его через turn.NewSTUNConn — это штатная, задокументированная
-// pion/turn возможность (см. examples/turn-client/tcp), а не самописный
-// протокол: NewSTUNConn сам разбирает STUN/ChannelData framing поверх
-// потокового TCP. Нужен на сетях (замечено на Ростелекоме), где UDP до
-// TURN-relay душится/дропается, а TCP до того же relay проходит — сравни
-// github.com/anton48/vk-turn-proxy-ios, который к той же VK/OK TURN-инфре
-// (calls.okcdn.ru) по умолчанию ходит именно через TCP.
+// net.PacketConn, которого ждёт turn.ClientConfig.Conn. По умолчанию — UDP.
+// Если tcp=true, поднимает обычное TCP-соединение и оборачивает его через
+// turn.NewSTUNConn — это штатная, задокументированная pion/turn возможность
+// (см. examples/turn-client/tcp): NewSTUNConn сам разбирает STUN/ChannelData
+// framing поверх потокового TCP. Нужен на сетях, где UDP до TURN-relay
+// душится/дропается, а TCP до того же relay проходит.
 func dialTURNConn(turnAddr string, tcp bool) (net.PacketConn, io.Closer, error) {
 	if !tcp {
 		resolved, err := net.ResolveUDPAddr("udp", turnAddr)
@@ -244,11 +239,7 @@ func RunSession(
 	// Глобальный rate-limit на сам момент TURN Allocate (не только на старт
 	// горутины воркера, см. workerDelay в group.go) — не более одной новой
 	// TURN-аллокации за тик по всей группе, независимо от того, сколько
-	// воркеров сейчас готовы её сделать. Без этого стаггеринг старта не
-	// спасает: на нестабильной сети (ретраи/задержки Allocate) несколько
-	// воркеров всё равно накладываются друг на друга и вместе выжигают
-	// VK-квоту (error 486) быстрее, чем должны. Тот же приём использует
-	// free-turn-proxy (internal/proxy/udprelay/loop.go, общий 200ms-тикер).
+	// воркеров сейчас готовы её сделать.
 	if allocateGate != nil {
 		select {
 		case <-allocateGate:
@@ -527,13 +518,30 @@ func RunSession(
 		// rawRouter вместо того чтобы ждать простоя — иначе "мёртвые"
 		// соединения от прошлого сеанса засоряют round-robin в downlinkLoop
 		// при быстром переподключении того же устройства.
+		//
+		// Горутина живёт всю сессию (ждёт sessCtx.Done()), поэтому её нужно
+		// дожидаться в proxyWg — иначе при быстром завершении сессии (когда
+		// родительский ctx не отменён) она переживёт функцию и будет висеть
+		// до отмены ctx, пытаясь записать в уже закрытый activeConn.
+		//
+		// Раньше тут был `select { case <-ctx.Done(): ... case <-sessCtx.Done(): }`
+		// — это гонка: sessCtx — child от ctx, поэтому при отмене родителя
+		// одновременно готовы оба канала, и Go выбирает случайный. В половине
+		// случаев disconnect-сообщение молча пропускалось. Теперь явно ждём
+		// завершения сессии, а затем проверяем, была ли она прервана отменой
+		// родительского контекста — только тогда шлём DISCONNECT_RAW.
+		proxyWg.Add(1)
 		go func() {
-			select {
-			case <-ctx.Done():
-				_ = activeConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-				_, _ = activeConn.Write([]byte("DISCONNECT_RAW:" + deviceID))
-			case <-sessCtx.Done():
+			defer proxyWg.Done()
+			<-sessCtx.Done()
+			if ctx.Err() == nil {
+				// Сессия завершилась по внутренней причине (ошибка IO,
+				// обрыв TURN) — сервер узнает об этом по своему таймауту
+				// простоя. Слать disconnect не нужно: соединение уже рвётся.
+				return
 			}
+			_ = activeConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+			_, _ = activeConn.Write([]byte("DISCONNECT_RAW:" + deviceID))
 		}()
 	}
 
@@ -625,7 +633,15 @@ func RunSession(
 			_, writeErr := activeConn.Write(pkt)
 			putPktBuf(pkt)
 			if writeErr != nil {
-				log.Printf("[ВОРКЕР #%d] Ошибка Writer: %v", sessionID, writeErr)
+				// При штатном шатдауне stopConn.AfterFunc ставит
+				// SetDeadline(now), и Write возвращает timeout — это не
+				// ошибка, а штатный способ разбудить заблокированную запись.
+				// Reader уже так делает (см. проверку sessCtx.Err() перед
+				// логом), Writer должен вести себя так же, иначе каждый
+				// disconnect даёт фейковую строку в логе.
+				if sessCtx.Err() == nil {
+					log.Printf("[ВОРКЕР #%d] Ошибка Writer: %v", sessionID, writeErr)
+				}
 				return
 			}
 		}
@@ -637,6 +653,17 @@ func RunSession(
 		defer sessCancel()
 		b := make([]byte, 2000)
 		for {
+			// Проверяем ДО SetReadDeadline: stopConn.AfterFunc при отмене
+			// sessCtx ставит SetDeadline(time.Now()), чтобы разбудить
+			// блокирующийся Read. Но если AfterFunc сработает между
+			// `if sessCtx.Err() != nil` (nil) и `SetReadDeadline(now+30m)`,
+			// читатель перезатрёт дедлайн и зависнет в Read() на 30 минут,
+			// пока сессия уже завершается. Проверка здесь сужает окно до
+			// наносекунд; основное время reader либо уже в Read() (и
+			// разбудится по stopConn), либо успеет увидеть sessCtx.Err().
+			if sessCtx.Err() != nil {
+				return
+			}
 			_ = activeConn.SetReadDeadline(time.Now().Add(sessionReadTimeout))
 			n, readErr := activeConn.Read(b)
 			if readErr != nil {
